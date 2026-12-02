@@ -28,7 +28,7 @@ jobs:
           gradle-version: '8.5'
           cache-disabled: true
 
-      - name: Build S25 APK v3.1 (500s Sync Gauge + Decimal Input)
+      - name: Build S25 APK v4.0 (Standalone + PC Sync)
         run: |
           if [ -d "S25_Subtitle_App" ]; then
             cd S25_Subtitle_App
@@ -46,10 +46,10 @@ jobs:
 
               defaultConfig {
                   applicationId "com.speed.s25subtitle"
-                  minSdk 26
+                  minSdk 29
                   targetSdk 33
-                  versionCode 4
-                  versionName "3.1"
+                  versionCode 5
+                  versionName "4.0"
               }
 
               buildTypes {
@@ -74,8 +74,11 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
@@ -98,7 +101,12 @@ jobs:
 
                   <service
                       android:name=".OverlayService"
-                      android:exported="false" />
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Real-time live stream subtitle overlay" />
+                  </service>
               </application>
           </manifest>
           EOF
@@ -106,11 +114,15 @@ jobs:
           cat << 'EOF' > app/src/main/java/com/speed/s25subtitle/MainActivity.kt
           package com.speed.s25subtitle
 
+          import android.Manifest
           import android.app.Activity
           import android.content.Context
           import android.content.Intent
+          import android.content.pm.PackageManager
           import android.graphics.Color
           import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
@@ -126,85 +138,203 @@ jobs:
 
           class MainActivity : Activity() {
               private lateinit var battBtn: Button
+              private lateinit var groqKeyInput: EditText
+              private lateinit var customWordsInput: EditText
+              private lateinit var chInput: EditText
+              private lateinit var sizeSeek: SeekBar
+
               private val defaultChannel = "s25_paikham_live"
+              private var selectedLang = "en"
               private var isSyncingUi = false
+              private val langBtns = LinkedHashMap<String, Button>()
+
+              companion object {
+                  private const val REQ_AUDIO_PERM = 2001
+                  private const val REQ_MEDIA_PROJ = 2002
+              }
+
+              private fun cardBg(borderColor: String): GradientDrawable {
+                  return GradientDrawable().apply {
+                      setColor(Color.parseColor("#161616"))
+                      cornerRadius = 24f
+                      setStroke(2, Color.parseColor(borderColor))
+                  }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
                   val prefs = getSharedPreferences("s25_sub_prefs", Context.MODE_PRIVATE)
                   var savedChannel = prefs.getString("channel", defaultChannel) ?: defaultChannel
-                  if (savedChannel.isBlank() || savedChannel == "s25_sub_default") {
-                      savedChannel = defaultChannel
-                  }
+                  if (savedChannel.isBlank() || savedChannel == "s25_sub_default") savedChannel = defaultChannel
                   val savedSize = prefs.getFloat("ko_size", 20f)
                   val savedDelayMs = prefs.getInt("delay_ms", 0).coerceIn(0, 500000)
+                  val savedGroqKeys = prefs.getString("groq_keys", "") ?: ""
+                  val savedWords = prefs.getString("custom_words", "IShowSpeed, Speed, Ronaldo, chat, bro") ?: ""
+                  selectedLang = prefs.getString("source_lang", "en") ?: "en"
 
                   val scroll = ScrollView(this).apply {
-                      setBackgroundColor(Color.parseColor("#0D0D0D"))
+                      setBackgroundColor(Color.parseColor("#0B0B0B"))
                   }
-
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setPadding(52, 60, 52, 60)
+                      setPadding(44, 52, 44, 64)
                   }
                   scroll.addView(root)
 
-                  val title = TextView(this).apply {
-                      text = "📱 갤럭시 S25 투명 자막기 v3.1"
-                      textSize = 21f
+                  root.addView(TextView(this).apply {
+                      text = "📱 S25 투명 자막기 v4.0 (단독 + PC)"
+                      textSize = 20f
                       setTextColor(Color.parseColor("#00FF7F"))
                       setTypeface(null, Typeface.BOLD)
-                  }
-                  root.addView(title)
+                  })
 
-                  val desc = TextView(this).apply {
-                      text = "• 최대 500초 싱크 지연 (소수점 입력 & 게이지바 연동)\n• 방송 중 우측 [✥] 버튼 더블탭으로 즉시 싱크 조절 가능"
-                      textSize = 13f
+                  root.addView(TextView(this).apply {
+                      text = "PC 없이 S25 내부 소리를 직접 번역하거나, 기존 PC 연동 모드로 쓸 수 있습니다."
+                      textSize = 12.5f
                       setTextColor(Color.parseColor("#AAAAAA"))
-                      setPadding(0, 12, 0, 24)
-                  }
-                  root.addView(desc)
+                      setPadding(0, 8, 0, 20)
+                  })
 
                   battBtn = Button(this).apply {
-                      textSize = 13f
+                      textSize = 12.5f
                       setTypeface(null, Typeface.BOLD)
-                      setPadding(0, 22, 0, 22)
+                      setPadding(0, 20, 0, 20)
                       setOnClickListener { requestIgnoreBattery() }
                   }
-                  val lpBatt = LinearLayout.LayoutParams(
+                  root.addView(battBtn, LinearLayout.LayoutParams(
                       LinearLayout.LayoutParams.MATCH_PARENT,
                       LinearLayout.LayoutParams.WRAP_CONTENT
-                  ).apply { bottomMargin = 24 }
-                  root.addView(battBtn, lpBatt)
+                  ).apply { bottomMargin = 22 })
                   updateBatteryButtonState()
 
-                  val chLabel = TextView(this).apply {
-                      text = "🔑 PC 직통 채널 ID"
-                      textSize = 14f
+                  // ================= [섹션 1] 폰 단독 모드 =================
+                  val standaloneBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = cardBg("#00AA55")
+                      setPadding(32, 28, 32, 30)
+                  }
+
+                  standaloneBox.addView(TextView(this).apply {
+                      text = "🎙️ 1. 폰 단독 실시간 자막 (PC 불필요)"
+                      textSize = 16f
+                      setTextColor(Color.parseColor("#00FF7F"))
+                      setTypeface(null, Typeface.BOLD)
+                  })
+
+                  standaloneBox.addView(TextView(this).apply {
+                      text = "• 유튜브/트위치 앱 소리를 직접 잡아 Groq로 즉시 번역\n• 방송 중 우측 [✥] 더블탭 = 일시정지/재개 (토큰 절약)"
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#CCCCCC"))
+                      setPadding(0, 6, 0, 18)
+                  })
+
+                  standaloneBox.addView(TextView(this).apply {
+                      text = "🔑 Groq API Key (쉼표 ','로 여러 개 입력 시 자동 순환)"
+                      textSize = 12.5f
                       setTextColor(Color.parseColor("#FFE600"))
                       setTypeface(null, Typeface.BOLD)
-                  }
-                  root.addView(chLabel)
+                  })
 
-                  val chInput = EditText(this).apply {
-                      setText(savedChannel)
-                      textSize = 16f
-                      setTextColor(Color.WHITE)
-                      setBackgroundColor(Color.parseColor("#1E1E1E"))
-                      setPadding(28, 20, 28, 20)
+                  groqKeyInput = EditText(this).apply {
+                      setText(savedGroqKeys)
+                      hint = "gsk_xxxx, gsk_yyyy (translator_config.json에서 복사)"
+                      setHintTextColor(Color.parseColor("#666666"))
+                      textSize = 13f
+                      setTextColor(Color.parseColor("#00FF7F"))
+                      setBackgroundColor(Color.parseColor("#0C0C0C"))
+                      setPadding(24, 18, 24, 18)
+                      isSingleLine = true
                   }
-                  root.addView(chInput)
+                  standaloneBox.addView(groqKeyInput, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  ).apply { topMargin = 8; bottomMargin = 16 })
+
+                  standaloneBox.addView(TextView(this).apply {
+                      text = "🌐 방송 음성 언어 선택"
+                      textSize = 12.5f
+                      setTextColor(Color.WHITE)
+                      setTypeface(null, Typeface.BOLD)
+                  })
+
+                  val langRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, 8, 0, 16)
+                  }
+                  val langs = listOf("en" to "영어(EN)", "ja" to "일본어(JA)", "zh" to "중국어(ZH)", "auto" to "자동")
+                  for ((code, label) in langs) {
+                      val b = Button(this).apply {
+                          text = label
+                          textSize = 11.5f
+                          setTypeface(null, Typeface.BOLD)
+                          setPadding(8, 14, 8, 14)
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                              marginEnd = 6
+                          }
+                          setOnClickListener {
+                              selectedLang = code
+                              prefs.edit().putString("source_lang", code).apply()
+                              refreshLangButtons()
+                          }
+                      }
+                      langBtns[code] = b
+                      langRow.addView(b)
+                  }
+                  standaloneBox.addView(langRow)
+                  refreshLangButtons()
+
+                  standaloneBox.addView(TextView(this).apply {
+                      text = "🎯 고유명사 힌트 (인식률 향상, 쉼표 구분)"
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#BBBBBB"))
+                  })
+
+                  customWordsInput = EditText(this).apply {
+                      setText(savedWords)
+                      textSize = 12.5f
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#0C0C0C"))
+                      setPadding(20, 14, 20, 14)
+                      isSingleLine = true
+                  }
+                  standaloneBox.addView(customWordsInput, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  ).apply { topMargin = 6; bottomMargin = 20 })
+
+                  val startStandaloneBtn = Button(this).apply {
+                      text = "🚀 폰 단독 투명 자막 시작 (PC 없음)"
+                      textSize = 15.5f
+                      setTextColor(Color.BLACK)
+                      setBackgroundColor(Color.parseColor("#00FF7F"))
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(0, 32, 0, 32)
+                      setOnClickListener { launchStandaloneFlow() }
+                  }
+                  standaloneBox.addView(startStandaloneBtn)
+
+                  root.addView(standaloneBox, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  ).apply { bottomMargin = 24 })
+
+                  // ================= [섹션 2] 공통 자막 크기 & 종료 =================
+                  val commonBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = cardBg("#333333")
+                      setPadding(32, 22, 32, 24)
+                  }
 
                   val sizeLabel = TextView(this).apply {
                       text = "📏 한국어 자막 크기: ${savedSize.toInt()}sp"
-                      textSize = 14f
+                      textSize = 13.5f
                       setTextColor(Color.WHITE)
-                      setPadding(0, 28, 0, 8)
+                      setTypeface(null, Typeface.BOLD)
                   }
-                  root.addView(sizeLabel)
+                  commonBox.addView(sizeLabel)
 
-                  val sizeSeek = SeekBar(this).apply {
+                  sizeSeek = SeekBar(this).apply {
                       max = 20
                       progress = (savedSize.toInt() - 14).coerceIn(0, 20)
                       setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -216,46 +346,76 @@ jobs:
                           override fun onStopTrackingTouch(s: SeekBar?) {}
                       })
                   }
-                  root.addView(sizeSeek)
+                  commonBox.addView(sizeSeek, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  ).apply { topMargin = 10; bottomMargin = 16 })
 
-                  // ================= 0.0 ~ 500.0초 싱크 지연 (게이지바 + 소수점 입력칸) =================
-                  val delayTitle = TextView(this).apply {
-                      text = "⏱️ 폰-PC 스트리밍 싱크 지연 (0.0 ~ 500.0초)"
-                      textSize = 14f
+                  val stopBtn = Button(this).apply {
+                      text = "⏹ 자막 오버레이 끄기"
+                      textSize = 14.5f
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#551515"))
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(0, 24, 0, 24)
+                      setOnClickListener {
+                          stopService(Intent(this@MainActivity, OverlayService::class.java))
+                          Toast.makeText(this@MainActivity, "자막 오버레이가 종료되었습니다.", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  commonBox.addView(stopBtn)
+
+                  root.addView(commonBox, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  ).apply { bottomMargin = 24 })
+
+                  // ================= [섹션 3] 기존 PC 연동 모드 =================
+                  val pcBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = cardBg("#2B4455")
+                      setPadding(32, 24, 32, 26)
+                  }
+
+                  pcBox.addView(TextView(this).apply {
+                      text = "📡 2. PC 연동 모드 (기존 방식 / 500초 싱크)"
+                      textSize = 15f
                       setTextColor(Color.parseColor("#00E5FF"))
                       setTypeface(null, Typeface.BOLD)
-                      setPadding(0, 32, 0, 10)
+                      setPadding(0, 0, 0, 12)
+                  })
+
+                  chInput = EditText(this).apply {
+                      setText(savedChannel)
+                      textSize = 14f
+                      setTextColor(Color.parseColor("#FFE600"))
+                      setBackgroundColor(Color.parseColor("#0C0C0C"))
+                      setPadding(24, 16, 24, 16)
+                      isSingleLine = true
                   }
-                  root.addView(delayTitle)
+                  pcBox.addView(chInput)
 
                   val inputRow = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, 14, 0, 8)
                   }
 
                   val delayInput = EditText(this).apply {
                       inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
                       setText(String.format(Locale.US, "%.1f", savedDelayMs / 1000.0))
-                      textSize = 17f
+                      textSize = 14f
                       setTextColor(Color.parseColor("#00FF7F"))
                       setTypeface(null, Typeface.BOLD)
-                      setBackgroundColor(Color.parseColor("#1E1E1E"))
+                      setBackgroundColor(Color.parseColor("#0C0C0C"))
                       gravity = Gravity.CENTER
-                      setPadding(24, 18, 24, 18)
-                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f)
+                      setPadding(14, 12, 14, 12)
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
                   }
                   inputRow.addView(delayInput)
 
-                  val unitLbl = TextView(this).apply {
-                      text = " 초(s) "
-                      textSize = 14f
-                      setTextColor(Color.WHITE)
-                      setPadding(8, 0, 12, 0)
-                  }
-                  inputRow.addView(unitLbl)
-
                   val delaySeek = SeekBar(this).apply {
-                      max = 5000 // 0.0s ~ 500.0s (0.1초 단위 5000단계)
+                      max = 5000
                       progress = (savedDelayMs / 100).coerceIn(0, 5000)
                   }
 
@@ -263,17 +423,10 @@ jobs:
                       val clampedMs = newMs.coerceIn(0, 500000)
                       prefs.edit().putInt("delay_ms", clampedMs).apply()
                       isSyncingUi = true
-                      if (updateSeek) {
-                          delaySeek.progress = (clampedMs / 100.0).roundToInt().coerceIn(0, 5000)
-                      }
+                      if (updateSeek) delaySeek.progress = (clampedMs / 100.0).roundToInt().coerceIn(0, 5000)
                       if (updateEdit) {
                           val sec = clampedMs / 1000.0
-                          val formatted = if (clampedMs % 100 == 0) {
-                              String.format(Locale.US, "%.1f", sec)
-                          } else {
-                              String.format(Locale.US, "%.2f", sec)
-                          }
-                          delayInput.setText(formatted)
+                          delayInput.setText(String.format(Locale.US, "%.1f", sec))
                           delayInput.setSelection(delayInput.text.length)
                       }
                       isSyncingUi = false
@@ -282,16 +435,15 @@ jobs:
                   fun makeStepBtn(label: String, deltaMs: Int): Button {
                       return Button(this).apply {
                           text = label
-                          textSize = 12f
+                          textSize = 11f
                           setTextColor(Color.WHITE)
                           setBackgroundColor(Color.parseColor("#2A2A2A"))
-                          setPadding(12, 14, 12, 14)
-                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.75f).apply {
-                              marginStart = 6
+                          setPadding(6, 10, 6, 10)
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.72f).apply {
+                              marginStart = 5
                           }
                           setOnClickListener {
-                              val curMs = prefs.getInt("delay_ms", 0)
-                              applyDelayMs(curMs + deltaMs, updateEdit = true, updateSeek = true)
+                              applyDelayMs(prefs.getInt("delay_ms", 0) + deltaMs, true, true)
                           }
                       }
                   }
@@ -300,22 +452,16 @@ jobs:
                   inputRow.addView(makeStepBtn("-0.1", -100))
                   inputRow.addView(makeStepBtn("+0.1", 100))
                   inputRow.addView(makeStepBtn("+1.0", 1000))
-                  root.addView(inputRow)
+                  pcBox.addView(inputRow)
 
                   delaySeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                       override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                          if (fromUser && !isSyncingUi) {
-                              applyDelayMs(p * 100, updateEdit = true, updateSeek = false)
-                          }
+                          if (fromUser && !isSyncingUi) applyDelayMs(p * 100, true, false)
                       }
                       override fun onStartTrackingTouch(s: SeekBar?) {}
                       override fun onStopTrackingTouch(s: SeekBar?) {}
                   })
-                  val lpSeek = LinearLayout.LayoutParams(
-                      LinearLayout.LayoutParams.MATCH_PARENT,
-                      LinearLayout.LayoutParams.WRAP_CONTENT
-                  ).apply { topMargin = 18 }
-                  root.addView(delaySeek, lpSeek)
+                  pcBox.addView(delaySeek)
 
                   delayInput.addTextChangedListener(object : TextWatcher {
                       override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -323,81 +469,142 @@ jobs:
                       override fun afterTextChanged(s: Editable?) {
                           if (isSyncingUi) return
                           val raw = s?.toString()?.trim() ?: ""
-                          if (raw.isEmpty() || raw == ".") {
-                              prefs.edit().putInt("delay_ms", 0).apply()
-                              isSyncingUi = true
-                              delaySeek.progress = 0
-                              isSyncingUi = false
-                              return
-                          }
-                          val parsedSec = raw.toDoubleOrNull() ?: return
-                          val clampedSec = parsedSec.coerceIn(0.0, 500.0)
-                          val ms = (clampedSec * 1000.0).roundToInt()
-                          applyDelayMs(ms, updateEdit = false, updateSeek = true)
+                          val sec = raw.toDoubleOrNull() ?: 0.0
+                          applyDelayMs((sec.coerceIn(0.0, 500.0) * 1000.0).roundToInt(), false, true)
                       }
                   })
 
-                  val startBtn = Button(this).apply {
-                      text = "🚀 투명 자막 오버레이 시작 / 설정 즉시 반영"
-                      textSize = 15f
-                      setTextColor(Color.BLACK)
-                      setBackgroundColor(Color.parseColor("#00FF7F"))
+                  val startPcBtn = Button(this).apply {
+                      text = "📡 PC 연동 투명 자막 시작"
+                      textSize = 14.5f
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#1D4E68"))
                       setTypeface(null, Typeface.BOLD)
-                      setPadding(0, 34, 0, 34)
+                      setPadding(0, 26, 0, 26)
                       setOnClickListener {
                           if (!Settings.canDrawOverlays(this@MainActivity)) {
                               Toast.makeText(this@MainActivity, "'다른 앱 위에 표시' 권한을 켜주세요!", Toast.LENGTH_LONG).show()
                               startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                               return@setOnClickListener
                           }
-
                           val ch = chInput.text.toString().trim().ifEmpty { defaultChannel }
                           val sz = (14 + sizeSeek.progress).toFloat()
                           val curDelayMs = prefs.getInt("delay_ms", 0).coerceIn(0, 500000)
-                          prefs.edit().putString("channel", ch).putFloat("ko_size", sz).putInt("delay_ms", curDelayMs).apply()
+                          prefs.edit().putString("channel", ch).putFloat("ko_size", sz).apply()
 
                           val svc = Intent(this@MainActivity, OverlayService::class.java).apply {
+                              putExtra("mode", "pc")
                               putExtra("channel", ch)
                               putExtra("ko_size", sz)
                               putExtra("delay_ms", curDelayMs)
                           }
-                          try {
-                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                  startForegroundService(svc)
-                              } else {
-                                  startService(svc)
-                              }
-                          } catch (_: Exception) {
-                              try { startService(svc) } catch (_: Exception) {}
-                          }
-                          Toast.makeText(this@MainActivity, "투명 자막이 켜졌습니다! (싱크 지연: ${curDelayMs / 1000.0}초)", Toast.LENGTH_SHORT).show()
+                          startServiceCompat(svc)
+                          Toast.makeText(this@MainActivity, "PC 연동 자막이 켜졌습니다!", Toast.LENGTH_SHORT).show()
                           moveTaskToBack(true)
                       }
                   }
-                  val lpStart = LinearLayout.LayoutParams(
+                  pcBox.addView(startPcBtn, LinearLayout.LayoutParams(
                       LinearLayout.LayoutParams.MATCH_PARENT,
                       LinearLayout.LayoutParams.WRAP_CONTENT
-                  ).apply { topMargin = 40 }
-                  root.addView(startBtn, lpStart)
+                  ).apply { topMargin = 18 })
 
-                  val stopBtn = Button(this).apply {
-                      text = "⏹ 자막 오버레이 끄기"
-                      textSize = 15f
-                      setTextColor(Color.WHITE)
-                      setBackgroundColor(Color.parseColor("#441111"))
-                      setPadding(0, 28, 0, 28)
-                      setOnClickListener {
-                          stopService(Intent(this@MainActivity, OverlayService::class.java))
-                          Toast.makeText(this@MainActivity, "자막 오버레이가 종료되었습니다.", Toast.LENGTH_SHORT).show()
+                  root.addView(pcBox)
+                  setContentView(scroll)
+              }
+
+              private fun refreshLangButtons() {
+                  for ((code, btn) in langBtns) {
+                      if (code == selectedLang) {
+                          btn.setBackgroundColor(Color.parseColor("#00AA55"))
+                          btn.setTextColor(Color.WHITE)
+                      } else {
+                          btn.setBackgroundColor(Color.parseColor("#2A2A2A"))
+                          btn.setTextColor(Color.parseColor("#999999"))
                       }
                   }
-                  val lpStop = LinearLayout.LayoutParams(
-                      LinearLayout.LayoutParams.MATCH_PARENT,
-                      LinearLayout.LayoutParams.WRAP_CONTENT
-                  ).apply { topMargin = 20 }
-                  root.addView(stopBtn, lpStop)
+              }
 
-                  setContentView(scroll)
+              private fun saveStandalonePrefs(): Boolean {
+                  val keys = groqKeyInput.text.toString().trim()
+                  if (keys.isEmpty()) {
+                      Toast.makeText(this, "먼저 Groq API Key를 입력해 주세요! (PC의 translator_config.json 참고)", Toast.LENGTH_LONG).show()
+                      return false
+                  }
+                  val prefs = getSharedPreferences("s25_sub_prefs", Context.MODE_PRIVATE)
+                  prefs.edit()
+                      .putString("groq_keys", keys)
+                      .putString("source_lang", selectedLang)
+                      .putString("custom_words", customWordsInput.text.toString().trim())
+                      .putFloat("ko_size", (14 + sizeSeek.progress).toFloat())
+                      .apply()
+                  return true
+              }
+
+              private fun launchStandaloneFlow() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "'다른 앱 위에 표시' 권한을 먼저 허용해 주세요!", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  if (!saveStandalonePrefs()) return
+
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO_PERM)
+                      return
+                  }
+                  requestMediaProjection()
+              }
+
+              private fun requestMediaProjection() {
+                  Toast.makeText(this, "안내 창에서 [전체 화면] -> [지금 시작]을 눌러주세요!", Toast.LENGTH_SHORT).show()
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJ)
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == REQ_AUDIO_PERM) {
+                      if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                          requestMediaProjection()
+                      } else {
+                          Toast.makeText(this, "내부 오디오 캡처를 위해 오디오 권한 허용이 필요합니다.", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_MEDIA_PROJ) {
+                      if (resultCode == Activity.RESULT_OK && data != null) {
+                          val prefs = getSharedPreferences("s25_sub_prefs", Context.MODE_PRIVATE)
+                          val svc = Intent(this, OverlayService::class.java).apply {
+                              putExtra("mode", "standalone")
+                              putExtra("mp_code", resultCode)
+                              putExtra("mp_data", data)
+                              putExtra("groq_keys", prefs.getString("groq_keys", ""))
+                              putExtra("source_lang", prefs.getString("source_lang", "en"))
+                              putExtra("custom_words", prefs.getString("custom_words", ""))
+                              putExtra("ko_size", prefs.getFloat("ko_size", 20f))
+                          }
+                          startServiceCompat(svc)
+                          Toast.makeText(this, "폰 단독 투명 자막 시작! 유튜브/트위치 앱을 켜세요.", Toast.LENGTH_SHORT).show()
+                          moveTaskToBack(true)
+                      } else {
+                          Toast.makeText(this, "내부 오디오 캡처 승인이 취소되었습니다.", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+              }
+
+              private fun startServiceCompat(svc: Intent) {
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(svc)
+                      } else {
+                          startService(svc)
+                      }
+                  } catch (_: Exception) {
+                      try { startService(svc) } catch (_: Exception) {}
+                  }
               }
 
               override fun onResume() {
@@ -407,9 +614,9 @@ jobs:
 
               private fun updateBatteryButtonState() {
                   val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                  val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) pm.isIgnoringBatteryOptimizations(packageName) else true
+                  val ok = pm.isIgnoringBatteryOptimizations(packageName)
                   if (ok) {
-                      battBtn.text = "✅ 배터리 절전 제외 완료 (끊김 없음)"
+                      battBtn.text = "✅ 배터리 절전 제외 완료 (백그라운드 끊김 없음)"
                       battBtn.setBackgroundColor(Color.parseColor("#143D29"))
                       battBtn.setTextColor(Color.parseColor("#00FF7F"))
                   } else {
@@ -421,12 +628,10 @@ jobs:
 
               private fun requestIgnoreBattery() {
                   try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                          val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                              data = Uri.parse("package:$packageName")
-                          }
-                          startActivity(intent)
+                      val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                          data = Uri.parse("package:$packageName")
                       }
+                      startActivity(intent)
                   } catch (_: Exception) {
                       try {
                           startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -443,28 +648,44 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.SharedPreferences
+          import android.content.pm.ServiceInfo
           import android.graphics.Color
           import android.graphics.PixelFormat
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioPlaybackCaptureConfiguration
+          import android.media.AudioRecord
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
           import android.os.*
           import android.text.Editable
           import android.text.InputType
           import android.text.TextWatcher
           import android.view.*
           import android.widget.*
+          import org.json.JSONArray
           import org.json.JSONObject
-          import java.io.ByteArrayOutputStream
-          import java.io.EOFException
-          import java.io.InputStream
+          import java.io.*
+          import java.net.HttpURLConnection
           import java.net.InetSocketAddress
           import java.net.Socket
           import java.net.SocketTimeoutException
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
           import java.util.Locale
+          import java.util.concurrent.ArrayBlockingQueue
+          import java.util.concurrent.ConcurrentHashMap
           import java.util.concurrent.CopyOnWriteArrayList
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicBoolean
           import java.util.concurrent.atomic.AtomicInteger
           import kotlin.math.abs
           import kotlin.math.roundToInt
+          import kotlin.math.sqrt
 
           class OverlayService : Service() {
               data class SubEntry(
@@ -488,26 +709,79 @@ jobs:
 
               private val sessionGen = AtomicInteger(0)
               private val uiHandler = Handler(Looper.getMainLooper())
+              private var activeMode = "pc"
               private var channelId = "s25_paikham_live"
               @Volatile private var delayMs = 0
               private var showSource = true
+              private val standalonePaused = AtomicBoolean(false)
 
-              // 최근 520초 분량의 자막을 보관하는 타임시프트 버퍼
+              // Standalone Audio / Groq Pipeline 상태
+              private var mediaProjection: MediaProjection? = null
+              private var audioRecord: AudioRecord? = null
+              private var groqKeys: List<String> = emptyList()
+              private var sourceLang: String = "en"
+              private var customWords: String = ""
+              private val wavQueue = ArrayBlockingQueue<ByteArray>(8)
+              private val recentContext = ArrayList<String>()
+              private val sttCooldown = ConcurrentHashMap<String, Long>()
+              private val llmCooldown = ConcurrentHashMap<String, Long>()
+              private val deadLlmModels = ConcurrentHashMap.newKeySet<String>()
+
+              // PC 연동 모드 520초 타임시프트 버퍼
               private val subHistory = CopyOnWriteArrayList<SubEntry>()
               private var seqCounter = 0L
               private var lastRenderedId = -1L
               private var lastTapTime = 0L
 
-              private val brokers = arrayOf(
-                  "broker.emqx.io",
-                  "broker.hivemq.com",
-                  "test.mosquitto.org"
+              private val brokers = arrayOf("broker.emqx.io", "broker.hivemq.com", "test.mosquitto.org")
+              private val groqLlmModels = arrayOf(
+                  "qwen/qwen3.8-27b",
+                  "openai/gpt-oss-120b",
+                  "openai/gpt-oss-20b",
+                  "llama-3.3-70b-versatile"
+              )
+
+              private val punctRegex = Regex("[\\s!?\\.,~…ー—\\-。、！？\"']")
+              private val thinkRegex = Regex("<think>[\\s\\S]*?</think>")
+              private val xmlRegex = Regex("</?(target|ref|context)[^>]*>", RegexOption.IGNORE_CASE)
+              private val bracketPrefixRegex = Regex("^\\[.*?\\]\\s*")
+              private val labelPrefixRegex = Regex("^(번역할 대사|번역된 대사|번역 결과|한국어 번역|복원 및 번역|출력)\\s*[:：]\\s*")
+              private val arrowPrefixRegex = Regex("^.*?(?:->|→|⇒)\\s*")
+
+              private val localDict = mapOf(
+                  "yes" to "네", "yeah" to "응", "yep" to "응", "yup" to "응",
+                  "no" to "아니", "nah" to "아니야", "hell no" to "절대 안 돼", "hell nah" to "절대 아님",
+                  "okay" to "오케이", "ok" to "오케이", "all right" to "좋아", "alright" to "좋아",
+                  "what" to "뭐?", "wait" to "잠깐만", "bro" to "형씨", "chat" to "채팅창", "yo" to "야!",
+                  "letsgo" to "가자!", "comeon" to "제발", "ohmygod" to "세상에!",
+                  "whatthefuck" to "대체 뭐야", "whatthehell" to "대체 뭐야", "holyshit" to "미친",
+                  "thankyou" to "고마워요", "thanks" to "고마워", "sorry" to "미안",
+                  "stop" to "멈춰!", "go" to "가자!", "look" to "봐봐", "run" to "뛰어!",
+                  "nice" to "나이스!", "shit" to "젠장", "fuck" to "씨발!",
+                  "はい" to "네", "うん" to "응", "いいえ" to "아니요", "ありがとう" to "고마워",
+                  "すみません" to "죄송합니다", "ごめん" to "미안", "やばい" to "위험해!", "すごい" to "대박!"
+              )
+
+              private val skipExact = setOf(
+                  "thank you.", "thank you", "you", "bye.", "bye", "please subscribe.",
+                  "the end", "the end.", ".", "i'm sorry.", "ありがとうございました。",
+                  "字幕", "谢谢。", "bgm", "ed", "笑い声", "音楽", "拍手", "2"
+              )
+
+              private val skipSubs = listOf(
+                  "subtitles by", "thank you for watching", "thanks for watching", "amara.org",
+                  "ご視聴ありがとう", "チャンネル登録", "日本語字幕", "谢谢观看", "字幕提供"
+              )
+
+              private val slangSetEn = setOf(
+                  "ngl", "lowkey", "trippin", "tripping", "cap", "deadass",
+                  "bussin", "finna", "boutta", "chat", "lock", "locked", "w", "l"
               )
 
               private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
                   if (key == "delay_ms") {
                       delayMs = sp.getInt("delay_ms", 0).coerceIn(0, 500000)
-                      uiHandler.post { renderTimeShiftedSubtitle() }
+                      if (activeMode == "pc") uiHandler.post { renderTimeShiftedSubtitle() }
                   } else if (key == "ko_size") {
                       val sz = sp.getFloat("ko_size", 20f)
                       uiHandler.post {
@@ -521,8 +795,10 @@ jobs:
 
               private val tickerRunnable = object : Runnable {
                   override fun run() {
-                      renderTimeShiftedSubtitle()
-                      uiHandler.postDelayed(this, 80L)
+                      if (activeMode == "pc") {
+                          renderTimeShiftedSubtitle()
+                          uiHandler.postDelayed(this, 80L)
+                      }
                   }
               }
 
@@ -535,46 +811,50 @@ jobs:
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  val inCh = intent?.getStringExtra("channel")?.trim()
-                  channelId = if (inCh.isNullOrEmpty() || inCh == "s25_sub_default") "s25_paikham_live" else inCh
+                  stopStandaloneCapture()
+                  uiHandler.removeCallbacks(tickerRunnable)
+                  val myGen = sessionGen.incrementAndGet()
+
+                  activeMode = intent?.getStringExtra("mode") ?: "pc"
                   val koSize = intent?.getFloatExtra("ko_size", prefs.getFloat("ko_size", 20f)) ?: 20f
-                  delayMs = (intent?.getIntExtra("delay_ms", prefs.getInt("delay_ms", 0)) ?: 0).coerceIn(0, 500000)
 
                   acquireWakeLock()
-                  startForegroundSafe()
-                  setupOverlayViews(koSize)
-                  uiHandler.removeCallbacks(tickerRunnable)
-                  uiHandler.post(tickerRunnable)
-                  startUnlimitedMqttReader()
-                  return START_STICKY
-              }
 
-              private fun renderTimeShiftedSubtitle() {
-                  if (subHistory.isEmpty() || !::srcView.isInitialized || !::koView.isInitialized) return
-                  val now = SystemClock.elapsedRealtime()
-                  val targetTime = now - delayMs
+                  if (activeMode == "standalone") {
+                      val rawKeys = intent?.getStringExtra("groq_keys") ?: prefs.getString("groq_keys", "") ?: ""
+                      groqKeys = rawKeys.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                      sourceLang = intent?.getStringExtra("source_lang") ?: prefs.getString("source_lang", "en") ?: "en"
+                      customWords = intent?.getStringExtra("custom_words") ?: prefs.getString("custom_words", "") ?: ""
+                      standalonePaused.set(false)
+                      wavQueue.clear()
+                      synchronized(recentContext) { recentContext.clear() }
 
-                  var candidate: SubEntry? = null
-                  for (entry in subHistory) {
-                      if (entry.arrivalMs <= targetTime) {
-                          candidate = entry
+                      startForegroundSafe(isMediaProjection = true)
+                      setupOverlayViews(koSize)
+
+                      val mpCode = intent?.getIntExtra("mp_code", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
+                      @Suppress("DEPRECATION")
+                      val mpData: Intent? = intent?.getParcelableExtra("mp_data")
+
+                      if (mpCode == Activity.RESULT_OK && mpData != null) {
+                          startStandaloneAudioPipeline(myGen, mpCode, mpData)
                       } else {
-                          break
+                          uiHandler.post {
+                              srcView.text = "[오류] 내부 오디오 권한이 없습니다."
+                              koView.text = "앱에서 다시 [폰 단독 투명 자막 시작]을 눌러주세요."
+                          }
                       }
-                  }
+                  } else {
+                      val inCh = intent?.getStringExtra("channel")?.trim()
+                      channelId = if (inCh.isNullOrEmpty() || inCh == "s25_sub_default") "s25_paikham_live" else inCh
+                      delayMs = (intent?.getIntExtra("delay_ms", prefs.getInt("delay_ms", 0)) ?: 0).coerceIn(0, 500000)
 
-                  if (candidate != null && candidate.id != lastRenderedId) {
-                      lastRenderedId = candidate.id
-                      val delayBadge = if (delayMs > 0) String.format(Locale.US, " -%.1fs", delayMs / 1000.0) else ""
-                      srcView.text = "[${candidate.lang}$delayBadge] ${candidate.src}"
-                      koView.text = candidate.ko
+                      startForegroundSafe(isMediaProjection = false)
+                      setupOverlayViews(koSize)
+                      uiHandler.post(tickerRunnable)
+                      startUnlimitedMqttReader(myGen)
                   }
-
-                  // 520초(520,000ms) 지난 오래된 자막 메모리 정리
-                  val cutoff = now - 520000L
-                  while (subHistory.isNotEmpty() && subHistory[0].arrivalMs < cutoff) {
-                      subHistory.removeAt(0)
-                  }
+                  return START_NOT_STICKY
               }
 
               private fun acquireWakeLock() {
@@ -583,172 +863,625 @@ jobs:
                           val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                           wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "S25Sub::OverlayWakeLock")
                       }
-                      if (wakeLock?.isHeld == false) {
-                          wakeLock?.acquire()
-                      }
+                      if (wakeLock?.isHeld == false) wakeLock?.acquire()
                   } catch (_: Exception) {}
               }
 
-              private fun startForegroundSafe() {
+              private fun startForegroundSafe(isMediaProjection: Boolean) {
                   try {
                       val chId = "s25_overlay_channel"
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                          val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                          val ch = NotificationChannel(chId, "S25 무제한 자막 서비스", NotificationManager.IMPORTANCE_LOW)
-                          nm.createNotificationChannel(ch)
-                          val notif = Notification.Builder(this, chId)
-                              .setContentTitle("S25 투명 자막 작동 중")
-                              .setContentText("채널: $channelId (✥ 더블탭: 싱크 조절)")
-                              .setSmallIcon(android.R.drawable.ic_media_play)
-                              .build()
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val ch = NotificationChannel(chId, "S25 투명 자막 서비스", NotificationManager.IMPORTANCE_LOW)
+                      nm.createNotificationChannel(ch)
+                      val subText = if (isMediaProjection) "폰 단독 실시간 자막 작동 중 ($sourceLang)" else "PC 연동 자막 작동 중 ($channelId)"
+                      val notif = Notification.Builder(this, chId)
+                          .setContentTitle("S25 투명 자막기 v4.0")
+                          .setContentText(subText)
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .build()
+
+                      if (isMediaProjection) {
+                          startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                      } else if (Build.VERSION.SDK_INT >= 34) {
+                          startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                      } else {
                           startForeground(1001, notif)
                       }
                   } catch (_: Exception) {}
               }
 
-              private fun toggleSyncPopup() {
-                  if (syncPanel != null) {
-                      try { wm.removeView(syncPanel) } catch (_: Exception) {}
-                      syncPanel = null
-                      return
-                  }
-
-                  val dm = resources.displayMetrics
-                  val boxBg = GradientDrawable().apply {
-                      setColor(Color.parseColor("#EE121212"))
-                      cornerRadius = 28f
-                      setStroke(3, Color.parseColor("#00FF7F"))
-                  }
-
-                  val panel = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      background = boxBg
-                      setPadding(36, 28, 36, 28)
-                  }
-
-                  val topRow = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                  }
-
-                  val title = TextView(this).apply {
-                      text = "⏱️ 실시간 싱크 지연 (0~500초)"
-                      textSize = 13f
-                      setTextColor(Color.parseColor("#00FF7F"))
-                      setTypeface(null, Typeface.BOLD)
-                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                  }
-                  topRow.addView(title)
-
-                  val closeBtn = TextView(this).apply {
-                      text = "✕ 닫기"
-                      textSize = 13f
-                      setTextColor(Color.parseColor("#FF8888"))
-                      setTypeface(null, Typeface.BOLD)
-                      setPadding(20, 6, 8, 6)
-                      setOnClickListener { toggleSyncPopup() }
-                  }
-                  topRow.addView(closeBtn)
-                  panel.addView(topRow)
-
-                  var syncingPopup = false
-                  val ctrlRow = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                      setPadding(0, 14, 0, 10)
-                  }
-
-                  val edit = EditText(this).apply {
-                      inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-                      setText(String.format(Locale.US, "%.1f", delayMs / 1000.0))
-                      textSize = 15f
-                      setTextColor(Color.parseColor("#FFE600"))
-                      setTypeface(null, Typeface.BOLD)
-                      setBackgroundColor(Color.parseColor("#222222"))
-                      gravity = Gravity.CENTER
-                      setPadding(16, 12, 16, 12)
-                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
-                  }
-                  ctrlRow.addView(edit)
-
-                  val seek = SeekBar(this).apply {
-                      max = 5000
-                      progress = (delayMs / 100).coerceIn(0, 5000)
-                  }
-
-                  fun updatePopupDelay(newMs: Int, upEdit: Boolean, upSeek: Boolean) {
-                      val clamped = newMs.coerceIn(0, 500000)
-                      delayMs = clamped
-                      prefs.edit().putInt("delay_ms", clamped).apply()
-                      syncingPopup = true
-                      if (upSeek) seek.progress = (clamped / 100.0).roundToInt().coerceIn(0, 5000)
-                      if (upEdit) {
-                          edit.setText(String.format(Locale.US, "%.1f", clamped / 1000.0))
-                          edit.setSelection(edit.text.length)
-                      }
-                      syncingPopup = false
-                      renderTimeShiftedSubtitle()
-                  }
-
-                  fun stepBtn(txt: String, dMs: Int): Button {
-                      return Button(this).apply {
-                          text = txt
-                          textSize = 11f
-                          setTextColor(Color.WHITE)
-                          setBackgroundColor(Color.parseColor("#2E2E2E"))
-                          setPadding(6, 8, 6, 8)
-                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f).apply {
-                              marginStart = 6
-                          }
-                          setOnClickListener { updatePopupDelay(delayMs + dMs, upEdit = true, upSeek = true) }
-                      }
-                  }
-
-                  ctrlRow.addView(stepBtn("-1.0", -1000))
-                  ctrlRow.addView(stepBtn("-0.1", -100))
-                  ctrlRow.addView(stepBtn("+0.1", 100))
-                  ctrlRow.addView(stepBtn("+1.0", 1000))
-                  panel.addView(ctrlRow)
-
-                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                          if (fromUser && !syncingPopup) {
-                              updatePopupDelay(p * 100, upEdit = true, upSeek = false)
-                          }
-                      }
-                      override fun onStartTrackingTouch(s: SeekBar?) {}
-                      override fun onStopTrackingTouch(s: SeekBar?) {}
-                  })
-                  panel.addView(seek)
-
-                  edit.addTextChangedListener(object : TextWatcher {
-                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                      override fun afterTextChanged(s: Editable?) {
-                          if (syncingPopup) return
-                          val raw = s?.toString()?.trim() ?: ""
-                          val sec = raw.toDoubleOrNull() ?: 0.0
-                          val ms = (sec.coerceIn(0.0, 500.0) * 1000.0).roundToInt()
-                          updatePopupDelay(ms, upEdit = false, upSeek = true)
-                      }
-                  })
-
-                  val popupParams = WindowManager.LayoutParams(
-                      (dm.widthPixels * 0.88).toInt(),
-                      WindowManager.LayoutParams.WRAP_CONTENT,
-                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                      PixelFormat.TRANSLUCENT
-                  ).apply {
-                      gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                      y = (subParams.y - 260).coerceAtLeast(80)
-                  }
-
-                  syncPanel = panel
-                  try { wm.addView(syncPanel, popupParams) } catch (_: Exception) {}
+              // ================= 폰 단독 모드: 내부 오디오 캡처 + VAD + Groq STT/번역 =================
+              private fun stopStandaloneCapture() {
+                  try {
+                      audioRecord?.stop()
+                  } catch (_: Exception) {}
+                  try {
+                      audioRecord?.release()
+                  } catch (_: Exception) {}
+                  audioRecord = null
+                  try {
+                      mediaProjection?.stop()
+                  } catch (_: Exception) {}
+                  mediaProjection = null
               }
 
+              private fun startStandaloneAudioPipeline(myGen: Int, mpCode: Int, mpData: Intent) {
+                  try {
+                      val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      val mp = mpm.getMediaProjection(mpCode, mpData)
+                      if (mp == null) {
+                          uiHandler.post {
+                              srcView.text = "[오류] MediaProjection 초기화 실패"
+                              koView.text = "앱에서 다시 시작해 주세요."
+                          }
+                          return
+                      }
+                      mediaProjection = mp
+
+                      // Android 14/15 필수 콜백 등록
+                      mp.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              if (sessionGen.get() == myGen) {
+                                  uiHandler.post {
+                                      srcView.text = "[시스템 중단] 화면 캡처가 종료되었습니다."
+                                      koView.text = "앱에서 다시 시작해 주세요."
+                                  }
+                              }
+                          }
+                      }, uiHandler)
+
+                      val captureConfig = AudioPlaybackCaptureConfiguration.Builder(mp)
+                          .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                          .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                          .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                          .build()
+
+                      val sampleRate = 16000
+                      val audioFormat = AudioFormat.Builder()
+                          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                          .setSampleRate(sampleRate)
+                          .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                          .build()
+
+                      val minBuf = AudioRecord.getMinBufferSize(
+                          sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                      )
+                      val bufSize = maxOf(minBuf * 2, sampleRate * 2)
+
+                      val rec = AudioRecord.Builder()
+                          .setAudioFormat(audioFormat)
+                          .setBufferSizeInBytes(bufSize)
+                          .setAudioPlaybackCaptureConfig(captureConfig)
+                          .build()
+
+                      if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                          uiHandler.post {
+                              srcView.text = "[오류] 내부 오디오 레코더 초기화 실패"
+                              koView.text = "오디오 권한과 화면 캡처 승인을 확인해 주세요."
+                          }
+                          return
+                      }
+
+                      audioRecord = rec
+                      rec.startRecording()
+
+                      uiHandler.post {
+                          srcView.text = "🎙️ 폰 단독 자막 대기 중 [${sourceLang.uppercase()}]"
+                          koView.text = "유튜브·트위치 영상을 재생하면 자동으로 번역됩니다!"
+                      }
+
+                      // 1) 오디오 수집 & 적응형 VAD 스레드
+                      Thread {
+                          val chunkSamples = 1600 // 0.1s at 16kHz
+                          val chunkSec = 0.1
+                          val shortBuf = ShortArray(chunkSamples)
+
+                          val preroll = ArrayList<FloatArray>()
+                          val speechChunks = ArrayList<FloatArray>()
+                          val ambientWindow = ArrayList<Double>()
+                          val speechRmsWindow = ArrayList<Double>()
+
+                          var isSpeaking = false
+                          var silenceChunks = 0
+                          var speechDuration = 0.0
+
+                          val startThresh = 0.0022
+                          val basePauseSec = 0.55
+                          val minSpeechSec = 1.6
+                          val maxSpeechSec = 6.0
+
+                          while (sessionGen.get() == myGen) {
+                              val readCount = try {
+                                  rec.read(shortBuf, 0, chunkSamples)
+                              } catch (_: Exception) {
+                                  -1
+                              }
+                              if (readCount <= 0) {
+                                  try { Thread.sleep(20) } catch (_: Exception) {}
+                                  continue
+                              }
+
+                              if (standalonePaused.get()) {
+                                  isSpeaking = false
+                                  speechChunks.clear()
+                                  preroll.clear()
+                                  silenceChunks = 0
+                                  continue
+                              }
+
+                              val fChunk = FloatArray(readCount)
+                              var sumSq = 0.0
+                              for (i in 0 until readCount) {
+                                  val v = shortBuf[i] / 32768.0f
+                                  fChunk[i] = v
+                                  sumSq += (v * v).toDouble()
+                              }
+                              val rms = sqrt(sumSq / readCount)
+
+                              ambientWindow.add(rms)
+                              if (ambientWindow.size > 30) ambientWindow.removeAt(0)
+                              val noiseFloor = if (ambientWindow.size >= 10) {
+                                  val sorted = ambientWindow.sorted()
+                                  sorted[sorted.size / 4]
+                              } else 0.0
+
+                              val isNoisy = noiseFloor > startThresh * 1.15
+                              val dynamicDipThresh = if (isNoisy) {
+                                  val peakAvg = if (speechRmsWindow.isNotEmpty()) speechRmsWindow.average() else startThresh * 2.0
+                                  maxOf(startThresh * 0.70, noiseFloor * 1.25, peakAvg * 0.30)
+                              } else {
+                                  startThresh * 0.55
+                              }
+                              val effPauseSec = if (isNoisy) maxOf(0.38, basePauseSec - 0.12) else basePauseSec
+                              val effMaxSec = if (isNoisy) 5.2 else maxSpeechSec
+                              val pauseNeeded = maxOf(3, (effPauseSec / chunkSec).roundToInt())
+
+                              if (!isSpeaking) {
+                                  preroll.add(fChunk)
+                                  if (preroll.size > 5) preroll.removeAt(0)
+                                  if (rms > maxOf(startThresh, noiseFloor * 1.35)) {
+                                      isSpeaking = true
+                                      speechChunks.clear()
+                                      speechChunks.addAll(preroll)
+                                      speechRmsWindow.clear()
+                                      speechRmsWindow.add(rms)
+                                      speechDuration = speechChunks.size * chunkSec
+                                      silenceChunks = 0
+                                  }
+                              } else {
+                                  speechChunks.add(fChunk)
+                                  speechDuration += chunkSec
+
+                                  if (rms <= dynamicDipThresh) {
+                                      silenceChunks++
+                                  } else {
+                                      silenceChunks = 0
+                                      speechRmsWindow.add(rms)
+                                      if (speechRmsWindow.size > 15) speechRmsWindow.removeAt(0)
+                                  }
+
+                                  val silenceDur = silenceChunks * chunkSec
+                                  val cutPause = (speechDuration >= minSpeechSec && silenceChunks >= pauseNeeded)
+                                  val microNeed = if (isNoisy) 2 else 4
+                                  val cutMicro = (speechDuration >= 4.0 && silenceChunks >= microNeed)
+                                  val cutMax = (speechDuration >= effMaxSec)
+                                  val falseAlarm = (speechDuration < 0.9 && silenceDur >= 0.9)
+
+                                  if (cutPause || cutMicro || cutMax) {
+                                      val wavBytes = encodeChunksToWav(speechChunks, sampleRate)
+                                      if (wavQueue.remainingCapacity() == 0) {
+                                          wavQueue.poll()
+                                      }
+                                      wavQueue.offer(wavBytes)
+
+                                      preroll.clear()
+                                      val tailKeep = if (cutMax) minOf(speechChunks.size, 3) else minOf(silenceChunks, 2)
+                                      if (tailKeep > 0) {
+                                          for (k in (speechChunks.size - tailKeep) until speechChunks.size) {
+                                              preroll.add(speechChunks[k])
+                                          }
+                                      }
+                                      isSpeaking = false
+                                      speechChunks.clear()
+                                      silenceChunks = 0
+                                  } else if (falseAlarm) {
+                                      preroll.clear()
+                                      val keep = minOf(speechChunks.size, 2)
+                                      for (k in (speechChunks.size - keep) until speechChunks.size) {
+                                          preroll.add(speechChunks[k])
+                                      }
+                                      isSpeaking = false
+                                      speechChunks.clear()
+                                      silenceChunks = 0
+                                  }
+                              }
+                          }
+                      }.apply { isDaemon = true; start() }
+
+                      // 2) Groq STT + 번역 처리 스레드
+                      Thread {
+                          while (sessionGen.get() == myGen) {
+                              val wav = try {
+                                  wavQueue.poll(300, TimeUnit.MILLISECONDS)
+                              } catch (_: Exception) {
+                                  null
+                              } ?: continue
+
+                              if (standalonePaused.get()) continue
+
+                              // 대기열 밀림 방지 (최신 음성 우선)
+                              var latestWav = wav
+                              while (wavQueue.size > 2) {
+                                  latestWav = wavQueue.poll() ?: break
+                              }
+
+                              val (sttText, sttErr) = callGroqWhisper(latestWav)
+                              if (sttText == null) {
+                                  if (sttErr == "403") {
+                                      uiHandler.post {
+                                          srcView.text = "[Groq 403 차단] 폰 VPN을 끄거나 노드를 변경해 주세요!"
+                                      }
+                                  } else if (sttErr == "429") {
+                                      uiHandler.post {
+                                          srcView.text = "[Groq STT 한도 초과(429)] 잠시 대기 중 (다중 API 키 권장)"
+                                      }
+                                  }
+                                  continue
+                              }
+
+                              val cleanSrc = sttText.trim()
+                              if (cleanSrc.isEmpty() || isHallucination(cleanSrc)) continue
+
+                              val (koText, tag) = translatePipeline(cleanSrc, sourceLang)
+                              if (standalonePaused.get() || sessionGen.get() != myGen) continue
+
+                              val langTag = if (sourceLang == "auto") "AUTO" else sourceLang.uppercase()
+                              uiHandler.post {
+                                  if (sessionGen.get() == myGen) {
+                                      srcView.text = "[$langTag·$tag] $cleanSrc"
+                                      koView.text = koText
+                                  }
+                              }
+                          }
+                      }.apply { isDaemon = true; start() }
+
+                  } catch (e: Exception) {
+                      uiHandler.post {
+                          srcView.text = "[단독 모드 오류] ${e.message}"
+                          koView.text = "권한 확인 후 다시 시작해 주세요."
+                      }
+                  }
+              }
+
+              private fun encodeChunksToWav(chunks: List<FloatArray>, sampleRate: Int): ByteArray {
+                  var totalSamples = 0
+                  var maxAmp = 0f
+                  for (c in chunks) {
+                      totalSamples += c.size
+                      for (v in c) {
+                          val a = abs(v)
+                          if (a > maxAmp) maxAmp = a
+                      }
+                  }
+                  val gain = if (maxAmp > 0f && maxAmp < 0.35f) (0.5f / maxAmp) else 1.0f
+                  val dataBytes = totalSamples * 2
+                  val buf = ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+                  buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+                  buf.putInt(36 + dataBytes)
+                  buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+                  buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+                  buf.putInt(16) // PCM chunk size
+                  buf.putShort(1) // PCM format
+                  buf.putShort(1) // Mono
+                  buf.putInt(sampleRate)
+                  buf.putInt(sampleRate * 2) // Byte rate
+                  buf.putShort(2) // Block align
+                  buf.putShort(16) // Bits per sample
+                  buf.put("data".toByteArray(Charsets.US_ASCII))
+                  buf.putInt(dataBytes)
+
+                  for (c in chunks) {
+                      for (v in c) {
+                          val scaled = (v * gain * 32767.0f).roundToInt().coerceIn(-32768, 32767)
+                          buf.putShort(scaled.toShort())
+                      }
+                  }
+                  return buf.array()
+              }
+
+              private fun callGroqWhisper(wavBytes: ByteArray): Pair<String?, String> {
+                  if (groqKeys.isEmpty()) return Pair(null, "NO_KEY")
+                  val now = System.currentTimeMillis()
+                  val sttModels = arrayOf("whisper-large-v3", "whisper-large-v3-turbo")
+                  var lastErr = "ERR"
+
+                  for ((kIdx, key) in groqKeys.withIndex()) {
+                      for (model in sttModels) {
+                          val cdKey = "$kIdx:$model"
+                          if ((sttCooldown[cdKey] ?: 0L) > now) continue
+
+                          var conn: HttpURLConnection? = null
+                          try {
+                              val boundary = "----S25SubBoundary${System.currentTimeMillis()}"
+                              val url = URL("https://api.groq.com/openai/v1/audio/transcriptions")
+                              conn = (url.openConnection() as HttpURLConnection).apply {
+                                  requestMethod = "POST"
+                                  connectTimeout = 5000
+                                  readTimeout = 6500
+                                  doOutput = true
+                                  setRequestProperty("Authorization", "Bearer $key")
+                                  setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                              }
+
+                              val out = DataOutputStream(BufferedOutputStream(conn.outputStream))
+                              fun writeField(name: String, value: String) {
+                                  out.writeBytes("--$boundary\r\n")
+                                  out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
+                                  out.write(value.toByteArray(Charsets.UTF_8))
+                                  out.writeBytes("\r\n")
+                              }
+
+                              writeField("model", model)
+                              writeField("response_format", "json")
+                              writeField("temperature", "0.0")
+                              if (sourceLang != "auto") writeField("language", sourceLang)
+                              if (customWords.isNotBlank()) writeField("prompt", customWords)
+
+                              out.writeBytes("--$boundary\r\n")
+                              out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n")
+                              out.writeBytes("Content-Type: audio/wav\r\n\r\n")
+                              out.write(wavBytes)
+                              out.writeBytes("\r\n--$boundary--\r\n")
+                              out.flush()
+                              out.close()
+
+                              val code = conn.responseCode
+                              if (code == 200) {
+                                  val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                                  val text = JSONObject(body).optString("text", "").trim()
+                                  return Pair(text, "OK")
+                              } else if (code == 429) {
+                                  sttCooldown[cdKey] = System.currentTimeMillis() + 60000L
+                                  lastErr = "429"
+                              } else if (code == 403) {
+                                  lastErr = "403"
+                                  return Pair(null, "403")
+                              } else {
+                                  lastErr = "ERR_$code"
+                              }
+                          } catch (_: Exception) {
+                              lastErr = "NET"
+                          } finally {
+                              try { conn?.disconnect() } catch (_: Exception) {}
+                          }
+                      }
+                  }
+                  return Pair(null, lastErr)
+              }
+
+              private fun isHallucination(text: String): Boolean {
+                  val low = text.trim().lowercase(Locale.US)
+                  if (low.isEmpty() || low in skipExact) return true
+                  val noPunct = punctRegex.replace(low, "")
+                  if (noPunct.isEmpty() || noPunct in skipExact) return true
+                  for (bad in skipSubs) {
+                      if (low.contains(bad)) return true
+                  }
+                  return false
+              }
+
+              private fun lookupLocalDict(text: String): String? {
+                  val low = text.trim().lowercase(Locale.US)
+                  localDict[low]?.let { return it }
+                  val noPunct = punctRegex.replace(low, "")
+                  if (noPunct.length <= 12) localDict[noPunct]?.let { return it }
+                  return null
+              }
+
+              private fun shouldSaveTokens(text: String, lang: String): Boolean {
+                  val clean = punctRegex.replace(text, " ").trim()
+                  if (clean.isEmpty()) return true
+                  if (lang == "en") {
+                      val words = clean.split(Regex("\\s+"))
+                      if (words.size <= 2 && words.none { it.lowercase(Locale.US) in slangSetEn }) return true
+                  } else if (lang == "ja" || lang == "zh") {
+                      if (clean.length <= 2) return true
+                  } else {
+                      if (clean.split(Regex("\\s+")).size <= 2) return true
+                  }
+                  return false
+              }
+
+              private fun cleanLlmOutput(raw: String): String {
+                  var t = thinkRegex.replace(raw, "").trim()
+                  t = xmlRegex.replace(t, "").trim()
+                  t = bracketPrefixRegex.replace(t, "").trim()
+                  t = labelPrefixRegex.replace(t, "").trim()
+                  val lines = t.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                  var out = if (lines.isNotEmpty()) lines.last() else t
+                  out = arrowPrefixRegex.replace(out, "").trim()
+                  out = out.trim('"', '\'', '“', '”', '‘', '’')
+                  return out
+              }
+
+              private fun translatePipeline(text: String, lang: String): Pair<String, String> {
+                  lookupLocalDict(text)?.let { return Pair(it, "DICT") }
+
+                  if (shouldSaveTokens(text, lang)) {
+                      val g = callGoogleTranslate(text, lang)
+                      pushContext(text)
+                      return Pair(g, "GTX")
+                  }
+
+                  val (groqOut, groqTag) = callGroqTranslate(text, lang)
+                  if (!groqOut.isNullOrBlank()) {
+                      pushContext(text)
+                      return Pair(groqOut, groqTag)
+                  }
+
+                  val fallback = callGoogleTranslate(text, lang)
+                  pushContext(text)
+                  return Pair(fallback, "GTX($groqTag)")
+              }
+
+              private fun pushContext(text: String) {
+                  synchronized(recentContext) {
+                      recentContext.add(text)
+                      if (recentContext.size > 2) recentContext.removeAt(0)
+                  }
+              }
+
+              private fun callGroqTranslate(text: String, lang: String): Pair<String?, String> {
+                  if (groqKeys.isEmpty()) return Pair(null, "NO_KEY")
+                  val ctxStr = synchronized(recentContext) {
+                      if (recentContext.isEmpty()) "없음" else recentContext.joinToString(" / ").takeLast(65)
+                  }
+                  val glossary = if (customWords.isNotBlank()) "\n- 고유명사 힌트: $customWords" else ""
+
+                  val sysPrompt = when (lang) {
+                      "en" -> "너는 영어 생방송 한국어 자막 번역기다.\n" +
+                              "1. 오직 <target> 안의 문장만 자연스러운 한국어 반말 구어체 한 줄로 번역해 출력해라(<ref> 합치기/원문 출력 금지).\n" +
+                              "2. 인방 슬랭(chat/Chad=채팅창, bro=형, lock in=집중해, ngl=솔직히, no cap/deadass=진심, W/L=최고/망함)과 STT 오타를 문맥에 맞게 교정해라.$glossary"
+                      "ja" -> "너는 일본 방송·애니 실시간 한국어 자막 번역기다. 오직 <target> 안의 문장만 100% 순수 한국어 구어체 한 줄로 번역하고 <ref>는 출력하지 마라.$glossary"
+                      else -> "너는 다국어 실시간 한국어 자막 번역기다. 오직 <target> 안의 문장만 자연스러운 한국어 구어체 한 줄로 번역하고 <ref>는 절대 출력하지 마라.$glossary"
+                  }
+
+                  val userMsg = "<ref>$ctxStr</ref>\n<target>$text</target>"
+                  val now = System.currentTimeMillis()
+                  var lastStatus = "LIMIT"
+
+                  for ((kIdx, key) in groqKeys.withIndex()) {
+                      for (model in groqLlmModels) {
+                          if (deadLlmModels.contains(model)) continue
+                          val cdKey = "$kIdx:$model"
+                          if ((llmCooldown[cdKey] ?: 0L) > now) continue
+
+                          val isGptOss = model.contains("gpt-oss", ignoreCase = true)
+                          val isQwen = model.contains("qwen", ignoreCase = true)
+
+                          val payload = JSONObject().apply {
+                              put("model", model)
+                              put("messages", JSONArray().apply {
+                                  put(JSONObject().put("role", "system").put("content", sysPrompt))
+                                  put(JSONObject().put("role", "user").put("content", userMsg))
+                              })
+                              put("temperature", 0.15)
+                              put("max_tokens", if (isGptOss) 450 else 110)
+                              if (isQwen) {
+                                  put("reasoning_effort", "none")
+                              } else if (isGptOss) {
+                                  put("reasoning_effort", "low")
+                                  put("include_reasoning", false)
+                              }
+                          }
+
+                          val (code, body) = postJson("https://api.groq.com/openai/v1/chat/completions", key, payload)
+                          if (code == 200) {
+                              try {
+                                  val rawOut = JSONObject(body)
+                                      .getJSONArray("choices")
+                                      .getJSONObject(0)
+                                      .getJSONObject("message")
+                                      .optString("content", "")
+                                  val cleaned = cleanLlmOutput(rawOut)
+                                  if (cleaned.isNotEmpty()) {
+                                      val shortM = model.substringAfterLast("/").take(10)
+                                      return Pair(cleaned, shortM)
+                                  }
+                              } catch (_: Exception) {}
+                          } else if (code == 400 && body.contains("reasoning")) {
+                              payload.remove("reasoning_effort")
+                              payload.remove("include_reasoning")
+                              val (c2, b2) = postJson("https://api.groq.com/openai/v1/chat/completions", key, payload)
+                              if (c2 == 200) {
+                                  try {
+                                      val rawOut = JSONObject(b2)
+                                          .getJSONArray("choices")
+                                          .getJSONObject(0)
+                                          .getJSONObject("message")
+                                          .optString("content", "")
+                                      val cleaned = cleanLlmOutput(rawOut)
+                                      if (cleaned.isNotEmpty()) {
+                                          return Pair(cleaned, model.substringAfterLast("/").take(10))
+                                      }
+                                  } catch (_: Exception) {}
+                              }
+                          } else if (code == 404) {
+                              deadLlmModels.add(model)
+                              lastStatus = "404"
+                          } else if (code == 429) {
+                              val waitMs = if (body.lowercase(Locale.US).contains("tokens per day")) 120000L else 25000L
+                              llmCooldown[cdKey] = System.currentTimeMillis() + waitMs
+                              lastStatus = "429"
+                          } else {
+                              lastStatus = "E$code"
+                          }
+                      }
+                  }
+                  return Pair(null, lastStatus)
+              }
+
+              private fun postJson(urlStr: String, apiKey: String, payload: JSONObject): Pair<Int, String> {
+                  var conn: HttpURLConnection? = null
+                  return try {
+                      conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                          requestMethod = "POST"
+                          connectTimeout = 4500
+                          readTimeout = 5000
+                          doOutput = true
+                          setRequestProperty("Authorization", "Bearer $apiKey")
+                          setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                      }
+                      conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                      val code = conn.responseCode
+                      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                      val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                      Pair(code, text)
+                  } catch (_: Exception) {
+                      Pair(-1, "")
+                  } finally {
+                      try { conn?.disconnect() } catch (_: Exception) {}
+                  }
+              }
+
+              private fun callGoogleTranslate(text: String, lang: String): String {
+                  val sl = when (lang) {
+                      "auto" -> "auto"
+                      "zh" -> "zh-CN"
+                      else -> lang
+                  }
+                  var conn: HttpURLConnection? = null
+                  return try {
+                      val q = URLEncoder.encode(text, "UTF-8")
+                      val u = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sl&tl=ko&dt=t&q=$q"
+                      conn = (URL(u).openConnection() as HttpURLConnection).apply {
+                          connectTimeout = 3000
+                          readTimeout = 3500
+                          setRequestProperty("User-Agent", "Mozilla/5.0")
+                      }
+                      if (conn.responseCode == 200) {
+                          val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                          val outer = JSONArray(raw)
+                          val segs = outer.optJSONArray(0)
+                          val sb = StringBuilder()
+                          if (segs != null) {
+                              for (i in 0 until segs.length()) {
+                                  val part = segs.optJSONArray(i)?.optString(0, "") ?: ""
+                                  sb.append(part)
+                              }
+                          }
+                          val out = sb.toString().trim()
+                          if (out.isNotEmpty()) out else text
+                      } else text
+                  } catch (_: Exception) {
+                      text
+                  } finally {
+                      try { conn?.disconnect() } catch (_: Exception) {}
+                  }
+              }
+
+              // ================= 공통 투명 오버레이 UI =================
               private fun setupOverlayViews(koSize: Float) {
                   removeOverlays()
                   wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -762,7 +1495,7 @@ jobs:
                   }
 
                   srcView = OutlinedTextView(this).apply {
-                      text = "[$channelId] 서버 연결 중..."
+                      text = if (activeMode == "standalone") "🎙️ 폰 단독 모드 준비 중..." else "[$channelId] PC 서버 연결 중..."
                       textSize = (koSize * 0.62f).coerceAtLeast(11f)
                       setTextColor(Color.parseColor("#DDDDDD"))
                       strokeWidthPx = 6f
@@ -771,7 +1504,7 @@ jobs:
                   }
 
                   koView = OutlinedTextView(this).apply {
-                      text = "유튜브·트위치 앱을 켜고 감상하세요! (✥ 더블탭: 싱크 조절)"
+                      text = if (activeMode == "standalone") "유튜브·트위치 앱을 켜세요! (✥ 더블탭: 일시정지)" else "유튜브·트위치 앱을 켜세요! (✥ 더블탭: 싱크 조절)"
                       textSize = koSize
                       setTextColor(Color.parseColor("#00FF7F"))
                       strokeWidthPx = 9f
@@ -853,8 +1586,21 @@ jobs:
                                   stopSelf()
                               } else if (elapsed < 300 && moved < 20f) {
                                   if (now - lastTapTime < 350L) {
-                                      // 더블탭: 미니 싱크 조절창 열기/닫기
-                                      toggleSyncPopup()
+                                      if (activeMode == "standalone") {
+                                          val pausedNow = !standalonePaused.get()
+                                          standalonePaused.set(pausedNow)
+                                          wavQueue.clear()
+                                          dragHandle?.text = if (pausedNow) "⏸" else "✥"
+                                          dragHandle?.setTextColor(Color.parseColor(if (pausedNow) "#FFE600" else "#00FF7F"))
+                                          if (pausedNow) {
+                                              srcView.text = "⏸️ 일시정지됨 (토큰 절약 중)"
+                                              koView.text = "재개하려면 우측 [⏸] 버튼을 더블탭하세요."
+                                          } else {
+                                              srcView.text = "▶️ 단독 번역 재개됨"
+                                          }
+                                      } else {
+                                          toggleSyncPopup()
+                                      }
                                       lastTapTime = 0L
                                   } else {
                                       lastTapTime = now
@@ -876,6 +1622,153 @@ jobs:
                       wm.addView(subContainer, subParams)
                       wm.addView(dragHandle, handleParams)
                   } catch (_: Exception) {}
+              }
+
+              // ================= PC 연동 모드 (기존 MQTT + 500초 싱크 유지) =================
+              private fun renderTimeShiftedSubtitle() {
+                  if (subHistory.isEmpty() || !::srcView.isInitialized || !::koView.isInitialized) return
+                  val now = SystemClock.elapsedRealtime()
+                  val targetTime = now - delayMs
+                  var candidate: SubEntry? = null
+                  for (entry in subHistory) {
+                      if (entry.arrivalMs <= targetTime) candidate = entry else break
+                  }
+                  if (candidate != null && candidate.id != lastRenderedId) {
+                      lastRenderedId = candidate.id
+                      val delayBadge = if (delayMs > 0) String.format(Locale.US, " -%.1fs", delayMs / 1000.0) else ""
+                      srcView.text = "[${candidate.lang}$delayBadge] ${candidate.src}"
+                      koView.text = candidate.ko
+                  }
+                  val cutoff = now - 520000L
+                  while (subHistory.isNotEmpty() && subHistory[0].arrivalMs < cutoff) {
+                      subHistory.removeAt(0)
+                  }
+              }
+
+              private fun toggleSyncPopup() {
+                  if (syncPanel != null) {
+                      try { wm.removeView(syncPanel) } catch (_: Exception) {}
+                      syncPanel = null
+                      return
+                  }
+                  val dm = resources.displayMetrics
+                  val boxBg = GradientDrawable().apply {
+                      setColor(Color.parseColor("#EE121212"))
+                      cornerRadius = 28f
+                      setStroke(3, Color.parseColor("#00FF7F"))
+                  }
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = boxBg
+                      setPadding(36, 28, 36, 28)
+                  }
+                  val topRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  topRow.addView(TextView(this).apply {
+                      text = "⏱️ 실시간 싱크 지연 (0~500초)"
+                      textSize = 13f
+                      setTextColor(Color.parseColor("#00FF7F"))
+                      setTypeface(null, Typeface.BOLD)
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  })
+                  topRow.addView(TextView(this).apply {
+                      text = "✕ 닫기"
+                      textSize = 13f
+                      setTextColor(Color.parseColor("#FF8888"))
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(20, 6, 8, 6)
+                      setOnClickListener { toggleSyncPopup() }
+                  })
+                  panel.addView(topRow)
+
+                  var syncingPopup = false
+                  val ctrlRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, 14, 0, 10)
+                  }
+                  val edit = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                      setText(String.format(Locale.US, "%.1f", delayMs / 1000.0))
+                      textSize = 15f
+                      setTextColor(Color.parseColor("#FFE600"))
+                      setTypeface(null, Typeface.BOLD)
+                      setBackgroundColor(Color.parseColor("#222222"))
+                      gravity = Gravity.CENTER
+                      setPadding(16, 12, 16, 12)
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
+                  }
+                  ctrlRow.addView(edit)
+
+                  val seek = SeekBar(this).apply {
+                      max = 5000
+                      progress = (delayMs / 100).coerceIn(0, 5000)
+                  }
+
+                  fun updatePopupDelay(newMs: Int, upEdit: Boolean, upSeek: Boolean) {
+                      val clamped = newMs.coerceIn(0, 500000)
+                      delayMs = clamped
+                      prefs.edit().putInt("delay_ms", clamped).apply()
+                      syncingPopup = true
+                      if (upSeek) seek.progress = (clamped / 100.0).roundToInt().coerceIn(0, 5000)
+                      if (upEdit) {
+                          edit.setText(String.format(Locale.US, "%.1f", clamped / 1000.0))
+                          edit.setSelection(edit.text.length)
+                      }
+                      syncingPopup = false
+                      renderTimeShiftedSubtitle()
+                  }
+
+                  fun stepBtn(txt: String, dMs: Int): Button {
+                      return Button(this).apply {
+                          text = txt
+                          textSize = 11f
+                          setTextColor(Color.WHITE)
+                          setBackgroundColor(Color.parseColor("#2E2E2E"))
+                          setPadding(6, 8, 6, 8)
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f).apply { marginStart = 6 }
+                          setOnClickListener { updatePopupDelay(delayMs + dMs, true, true) }
+                      }
+                  }
+                  ctrlRow.addView(stepBtn("-1.0", -1000))
+                  ctrlRow.addView(stepBtn("-0.1", -100))
+                  ctrlRow.addView(stepBtn("+0.1", 100))
+                  ctrlRow.addView(stepBtn("+1.0", 1000))
+                  panel.addView(ctrlRow)
+
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                          if (fromUser && !syncingPopup) updatePopupDelay(p * 100, true, false)
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  panel.addView(seek)
+
+                  edit.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          if (syncingPopup) return
+                          val sec = s?.toString()?.trim()?.toDoubleOrNull() ?: 0.0
+                          updatePopupDelay((sec.coerceIn(0.0, 500.0) * 1000.0).roundToInt(), false, true)
+                      }
+                  })
+
+                  val popupParams = WindowManager.LayoutParams(
+                      (dm.widthPixels * 0.88).toInt(),
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                      y = (subParams.y - 260).coerceAtLeast(80)
+                  }
+                  syncPanel = panel
+                  try { wm.addView(syncPanel, popupParams) } catch (_: Exception) {}
               }
 
               private fun encodeVarLen(len: Int): ByteArray {
@@ -930,9 +1823,7 @@ jobs:
                   }
               }
 
-              private fun startUnlimitedMqttReader() {
-                  val myGen = sessionGen.incrementAndGet()
-
+              private fun startUnlimitedMqttReader(myGen: Int) {
                   Thread {
                       var bIdx = 0
                       while (sessionGen.get() == myGen) {
@@ -951,22 +1842,19 @@ jobs:
                               val cid = "s25_${channelId}_${System.currentTimeMillis() % 100000}"
                               out.write(buildConnectPacket(cid))
                               out.flush()
-
                               val connAck = ByteArray(4)
                               readExact(input, connAck)
 
-                              val topic = "s25_live_sub/$channelId"
-                              out.write(buildSubscribePacket(topic))
+                              out.write(buildSubscribePacket("s25_live_sub/$channelId"))
                               out.flush()
 
                               uiHandler.post {
                                   if (sessionGen.get() == myGen && subHistory.isEmpty()) {
-                                      srcView.text = "[$channelId] 🟢 실시간 연결 완료 ($host)"
+                                      srcView.text = "[$channelId] 🟢 PC 실시간 연결 완료 ($host)"
                                   }
                               }
 
                               var awaitingPingResp = false
-
                               while (sessionGen.get() == myGen) {
                                   try {
                                       val header = input.read()
@@ -982,11 +1870,8 @@ jobs:
                                           if ((eb and 128) == 0) break
                                           multiplier *= 128
                                       }
-
                                       val payloadBuf = ByteArray(remLen)
-                                      if (remLen > 0) {
-                                          readExact(input, payloadBuf)
-                                      }
+                                      if (remLen > 0) readExact(input, payloadBuf)
 
                                       val pktType = (header shr 4) and 0x0F
                                       if (pktType == 3 && remLen > 2) {
@@ -997,15 +1882,12 @@ jobs:
                                               val msgStr = String(payloadBuf, offset, remLen - offset, Charsets.UTF_8).trim()
                                               if (msgStr.startsWith("{")) {
                                                   val subObj = JSONObject(msgStr)
-                                                  val lang = subObj.optString("lang", "EN")
-                                                  val src = subObj.optString("src", "")
-                                                  val ko = subObj.optString("ko", "")
                                                   val entry = SubEntry(
                                                       id = ++seqCounter,
                                                       arrivalMs = SystemClock.elapsedRealtime(),
-                                                      lang = lang,
-                                                      src = src,
-                                                      ko = ko
+                                                      lang = subObj.optString("lang", "EN"),
+                                                      src = subObj.optString("src", ""),
+                                                      ko = subObj.optString("ko", "")
                                                   )
                                                   subHistory.add(entry)
                                                   uiHandler.post { renderTimeShiftedSubtitle() }
@@ -1013,9 +1895,7 @@ jobs:
                                           }
                                       }
                                   } catch (_: SocketTimeoutException) {
-                                      if (awaitingPingResp) {
-                                          throw EOFException("Ping timeout")
-                                      }
+                                      if (awaitingPingResp) throw EOFException("Ping timeout")
                                       awaitingPingResp = true
                                       out.write(byteArrayOf(0xC0.toByte(), 0x00.toByte()))
                                       out.flush()
@@ -1028,22 +1908,13 @@ jobs:
                               try { sock?.close() } catch (_: Exception) {}
                           }
                       }
-                  }.apply {
-                      isDaemon = true
-                      start()
-                  }
+                  }.apply { isDaemon = true; start() }
               }
 
               private fun removeOverlays() {
-                  try {
-                      if (syncPanel != null) wm.removeView(syncPanel)
-                  } catch (_: Exception) {}
-                  try {
-                      if (subContainer != null) wm.removeView(subContainer)
-                  } catch (_: Exception) {}
-                  try {
-                      if (dragHandle != null) wm.removeView(dragHandle)
-                  } catch (_: Exception) {}
+                  try { if (syncPanel != null) wm.removeView(syncPanel) } catch (_: Exception) {}
+                  try { if (subContainer != null) wm.removeView(subContainer) } catch (_: Exception) {}
+                  try { if (dragHandle != null) wm.removeView(dragHandle) } catch (_: Exception) {}
                   syncPanel = null
                   subContainer = null
                   dragHandle = null
@@ -1051,11 +1922,10 @@ jobs:
 
               override fun onDestroy() {
                   sessionGen.incrementAndGet()
+                  stopStandaloneCapture()
                   uiHandler.removeCallbacks(tickerRunnable)
                   try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) } catch (_: Exception) {}
-                  try {
-                      if (wakeLock?.isHeld == true) wakeLock?.release()
-                  } catch (_: Exception) {}
+                  try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
                   removeOverlays()
                   super.onDestroy()
               }
@@ -1073,7 +1943,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add S25_Subtitle_Overlay.apk
-            git commit -m "Publish v3.1 APK with 500s sync slider and decimal input" || true
+            git commit -m "Publish v4.0 APK (Standalone + PC Sync)" || true
             git push origin HEAD:main || true
           fi
 
